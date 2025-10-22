@@ -16,8 +16,19 @@ interface EmailAnalysis {
   date: Date;
   textPlain?: string;
   textHtml?: string;
+  rawHtml?: string;
   attachments: AttachmentSummary[];
   inlineImages: InlineImageInfo[];
+  mimeStructure: MimePartInfo[];
+}
+
+interface MimePartInfo {
+  partNumber: string;
+  contentType: string;
+  contentDisposition?: string;
+  contentId?: string;
+  size?: number;
+  description: string;
 }
 
 interface AttachmentSummary {
@@ -55,12 +66,12 @@ class GmailAnalyzer {
   async connect(): Promise<void> {
     return new Promise((resolve, reject) => {
       this.imap.once("ready", () => {
-        console.log("✅ Connected to Gmail IMAP");
+        console.log("Connected to Gmail IMAP");
         resolve();
       });
 
       this.imap.once("error", (err: Error) => {
-        console.error("❌ IMAP connection error:", err.message);
+        console.error("IMAP connection error:", err.message);
         reject(err);
       });
 
@@ -76,7 +87,7 @@ class GmailAnalyzer {
           return;
         }
 
-        console.log(`📬 Inbox has ${box.messages.total} messages`);
+        console.log(`Inbox has ${box.messages.total} messages`);
 
         // Fetch the latest email
         const fetch = this.imap.seq.fetch(box.messages.total + ":*", {
@@ -85,7 +96,7 @@ class GmailAnalyzer {
         });
 
         fetch.on("message", (msg, seqno) => {
-          console.log(`📧 Processing message #${seqno}`);
+          console.log(`Processing message #${seqno}`);
 
           let buffer = "";
 
@@ -97,8 +108,13 @@ class GmailAnalyzer {
 
           msg.once("end", async () => {
             try {
+              // Get the raw HTML before CID processing
+              const rawHtml = this.extractRawHtml(buffer);
+
+              // Parse with simpleParser - it will still convert CIDs but we have the raw version
               const parsed = await simpleParser(buffer);
-              const analysis = await this.analyzeEmail(parsed);
+
+              const analysis = await this.analyzeEmail(parsed, rawHtml, buffer);
               resolve(analysis);
             } catch (parseErr) {
               reject(parseErr);
@@ -111,15 +127,190 @@ class GmailAnalyzer {
         });
 
         fetch.once("end", () => {
-          console.log("✅ Finished fetching messages");
+          console.log("Finished fetching messages");
         });
       });
     });
   }
 
-  private async analyzeEmail(parsed: ParsedMail): Promise<EmailAnalysis> {
+  private extractRawHtml(rawEmail: string): string | undefined {
+    // Extract HTML content from raw email without CID processing
+    const lines = rawEmail.split("\n");
+    let inHtmlSection = false;
+    let htmlContent = "";
+    let boundary = "";
+
+    // Find the boundary for multipart messages
+    const boundaryMatch = rawEmail.match(/boundary="?([^"\s]+)"?/i);
+    if (boundaryMatch) {
+      boundary = boundaryMatch[1];
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+
+      // Look for HTML content type
+      if (line.toLowerCase().includes("content-type: text/html")) {
+        inHtmlSection = true;
+        // Skip headers until we find the empty line
+        while (i < lines.length && lines[i].trim() !== "") {
+          i++;
+        }
+        continue;
+      }
+
+      // Check if we've hit a boundary (end of this section)
+      if (boundary && line.includes(`--${boundary}`)) {
+        if (inHtmlSection) {
+          break;
+        }
+        inHtmlSection = false;
+        continue;
+      }
+
+      // Collect HTML content
+      if (inHtmlSection) {
+        htmlContent += line + "\n";
+      }
+    }
+
+    return htmlContent.trim() || undefined;
+  }
+
+  private analyzeMimeStructure(rawEmail: string): MimePartInfo[] {
+    const parts: MimePartInfo[] = [];
+    const lines = rawEmail.split("\n");
+
+    // Find the main content type
+    const contentTypeMatch = rawEmail.match(/^Content-Type:\s*([^;\r\n]+)/im);
+    if (contentTypeMatch) {
+      parts.push({
+        partNumber: "1",
+        contentType: contentTypeMatch[1].trim(),
+        description: "Main message container",
+      });
+    }
+
+    // Find all boundaries (nested multipart support)
+    const boundaryMatches = rawEmail.match(/boundary="?([^"\s\r\n]+)"?/gi);
+    const boundaries = boundaryMatches
+      ? boundaryMatches
+          .map((match) => {
+            const boundaryMatch = match.match(/boundary="?([^"\s\r\n]+)"?/i);
+            return boundaryMatch ? boundaryMatch[1] : null;
+          })
+          .filter(Boolean)
+      : [];
+
+    if (boundaries.length > 0) {
+      let partNumber = 2;
+
+      // Process each boundary
+      for (const boundary of boundaries) {
+        let inPart = false;
+        let currentContentType = "";
+        let currentDisposition = "";
+        let currentContentId = "";
+        let headersDone = false;
+
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const trimmedLine = line.trim();
+
+          // Check for boundary start
+          if (trimmedLine === `--${boundary}`) {
+            if (inPart && currentContentType) {
+              // Save the previous part
+              let description = this.getPartDescription(
+                currentContentType,
+                currentDisposition
+              );
+              parts.push({
+                partNumber: partNumber.toString(),
+                contentType: currentContentType,
+                contentDisposition: currentDisposition || undefined,
+                contentId: currentContentId || undefined,
+                description,
+              });
+              partNumber++;
+            }
+
+            inPart = true;
+            currentContentType = "";
+            currentDisposition = "";
+            currentContentId = "";
+            headersDone = false;
+            continue;
+          }
+
+          // Check for boundary end
+          if (trimmedLine === `--${boundary}--`) {
+            if (inPart && currentContentType) {
+              let description = this.getPartDescription(
+                currentContentType,
+                currentDisposition
+              );
+              parts.push({
+                partNumber: partNumber.toString(),
+                contentType: currentContentType,
+                contentDisposition: currentDisposition || undefined,
+                contentId: currentContentId || undefined,
+                description,
+              });
+              partNumber++;
+            }
+            break;
+          }
+
+          if (inPart && !headersDone) {
+            // Empty line marks end of headers
+            if (trimmedLine === "") {
+              headersDone = true;
+              continue;
+            }
+
+            // Parse headers
+            if (line.toLowerCase().startsWith("content-type:")) {
+              currentContentType = line.substring(13).split(";")[0].trim();
+            } else if (line.toLowerCase().startsWith("content-disposition:")) {
+              currentDisposition = line.substring(20).split(";")[0].trim();
+            } else if (line.toLowerCase().startsWith("content-id:")) {
+              currentContentId = line.substring(11).trim();
+            }
+          }
+        }
+      }
+    }
+
+    return parts;
+  }
+
+  private getPartDescription(contentType: string, disposition: string): string {
+    if (contentType.includes("text/plain")) {
+      return "Plain text version of the message";
+    } else if (contentType.includes("text/html")) {
+      return "HTML version of the message";
+    } else if (contentType.includes("image/") && disposition === "inline") {
+      return "Inline image (embedded in HTML)";
+    } else if (contentType.includes("image/")) {
+      return "Image attachment";
+    } else if (disposition === "attachment") {
+      return "File attachment";
+    } else if (contentType.includes("multipart/")) {
+      return "Container for multiple parts";
+    } else {
+      return "Other content";
+    }
+  }
+
+  private async analyzeEmail(
+    parsed: ParsedMail,
+    rawHtml?: string,
+    rawEmail?: string
+  ): Promise<EmailAnalysis> {
     const attachments: AttachmentSummary[] = [];
     const inlineImages: InlineImageInfo[] = [];
+    const mimeStructure = rawEmail ? this.analyzeMimeStructure(rawEmail) : [];
 
     // Process attachments
     if (parsed.attachments) {
@@ -141,8 +332,10 @@ class GmailAnalyzer {
           summary.contentId &&
           summary.contentType.startsWith("image/")
         ) {
+          // Use raw HTML to preserve original cid: references
+          const htmlToSearch = rawHtml || parsed.html || "";
           const cidReferences = this.findCidReferences(
-            parsed.html || "",
+            htmlToSearch,
             summary.contentId
           );
 
@@ -162,8 +355,10 @@ class GmailAnalyzer {
       date: parsed.date || new Date(),
       textPlain: parsed.text,
       textHtml: parsed.html || undefined,
+      rawHtml: rawHtml || undefined,
       attachments,
       inlineImages,
+      mimeStructure,
     };
   }
 
@@ -195,7 +390,7 @@ class GmailAnalyzer {
   async disconnect(): Promise<void> {
     return new Promise((resolve) => {
       this.imap.once("end", () => {
-        console.log("👋 Disconnected from Gmail IMAP");
+        console.log("Disconnected from Gmail IMAP");
         resolve();
       });
       this.imap.end();
@@ -205,39 +400,92 @@ class GmailAnalyzer {
 
 function printEmailAnalysis(analysis: EmailAnalysis): void {
   console.log("\n" + "=".repeat(80));
-  console.log("📧 EMAIL ANALYSIS");
+  console.log("EMAIL ANALYSIS");
   console.log("=".repeat(80));
 
-  console.log(`📌 Subject: ${analysis.subject}`);
-  console.log(`👤 From: ${analysis.from}`);
-  console.log(`📅 Date: ${analysis.date.toISOString()}`);
+  console.log(`Subject: ${analysis.subject}`);
+  console.log(`From: ${analysis.from}`);
+  console.log(`Date: ${analysis.date.toISOString()}`);
 
+  // Show MIME structure first to explain what we're looking at
   console.log("\n" + "-".repeat(40));
-  console.log("📝 TEXT/PLAIN CONTENT:");
+  console.log("EMAIL STRUCTURE (MIME Parts):");
   console.log("-".repeat(40));
-  if (analysis.textPlain) {
-    console.log(
-      analysis.textPlain.substring(0, 500) +
-        (analysis.textPlain.length > 500 ? "..." : "")
-    );
+  if (analysis.mimeStructure.length > 0) {
+    analysis.mimeStructure.forEach((part) => {
+      console.log(`Part ${part.partNumber}: ${part.contentType}`);
+      console.log(`  Purpose: ${part.description}`);
+      if (part.contentDisposition) {
+        console.log(`  Disposition: ${part.contentDisposition}`);
+      }
+      if (part.contentId) {
+        console.log(`  Content-ID: ${part.contentId}`);
+      }
+      console.log("");
+    });
   } else {
-    console.log("(No plain text content)");
+    console.log("(Simple single-part message)");
   }
 
   console.log("\n" + "-".repeat(40));
-  console.log("🌐 TEXT/HTML CONTENT:");
+  console.log("PART CONTENTS:");
   console.log("-".repeat(40));
-  if (analysis.textHtml) {
+
+  // Check what parts actually exist
+  const hasTextPlain = analysis.mimeStructure.some((part) =>
+    part.contentType.includes("text/plain")
+  );
+  const hasTextHtml = analysis.mimeStructure.some((part) =>
+    part.contentType.includes("text/html")
+  );
+
+  if (hasTextPlain) {
+    console.log("\nTEXT/PLAIN CONTENT (Part with text/plain):");
+    if (analysis.textPlain) {
+      console.log(
+        analysis.textPlain.substring(0, 500) +
+          (analysis.textPlain.length > 500 ? "..." : "")
+      );
+    } else {
+      console.log("(Content exists but could not be extracted)");
+    }
+  }
+
+  if (hasTextHtml) {
     console.log(
-      analysis.textHtml.substring(0, 500) +
-        (analysis.textHtml.length > 500 ? "..." : "")
+      "\nRAW HTML CONTENT (Part with text/html - original cid: references):"
     );
-  } else {
-    console.log("(No HTML content)");
+    if (analysis.rawHtml) {
+      console.log(
+        analysis.rawHtml.substring(0, 500) +
+          (analysis.rawHtml.length > 500 ? "..." : "")
+      );
+    } else {
+      console.log("(HTML part exists but could not extract raw content)");
+    }
+
+    console.log(
+      "\nPROCESSED HTML CONTENT (mailparser converted cid: to data: URLs):"
+    );
+    if (analysis.textHtml) {
+      console.log(
+        analysis.textHtml.substring(0, 500) +
+          (analysis.textHtml.length > 500 ? "..." : "")
+      );
+    } else {
+      console.log("(HTML part exists but mailparser could not process it)");
+    }
+  }
+
+  if (!hasTextPlain && !hasTextHtml) {
+    console.log("\n(This email contains no text/plain or text/html parts)");
+    console.log(
+      "It may be a pure attachment email or have an unusual structure."
+    );
   }
 
   console.log("\n" + "-".repeat(40));
-  console.log("📎 ATTACHMENTS SUMMARY:");
+  console.log("ATTACHMENT PARTS (inline images & file attachments):");
   console.log("-".repeat(40));
   if (analysis.attachments.length > 0) {
     analysis.attachments.forEach((att, index) => {
@@ -254,7 +502,7 @@ function printEmailAnalysis(analysis: EmailAnalysis): void {
   }
 
   console.log("\n" + "-".repeat(40));
-  console.log("🖼️  INLINE IMAGES & CID REFERENCES:");
+  console.log("CID REFERENCE ANALYSIS:");
   console.log("-".repeat(40));
   if (analysis.inlineImages.length > 0) {
     analysis.inlineImages.forEach((img, index) => {
@@ -270,13 +518,25 @@ function printEmailAnalysis(analysis: EmailAnalysis): void {
       console.log("");
     });
 
-    if (analysis.textHtml && analysis.inlineImages.length > 0) {
-      console.log("🔍 CID Reference Analysis:");
+    console.log("\nHow This Works:");
+    console.log('1. The HTML part contains <img src="cid:..." references');
+    console.log("2. Inline image parts have matching Content-ID headers");
+    console.log(
+      "3. Email clients resolve cid: URLs by finding the matching Content-ID"
+    );
+    console.log(
+      "4. This allows images to be embedded without external HTTP requests"
+    );
+    console.log("");
+
+    if (analysis.rawHtml && analysis.inlineImages.length > 0) {
+      console.log("Key Observations:");
+      console.log("- RAW HTML shows original cid: references as sent");
       console.log(
-        "This demonstrates how inline images are referenced in HTML using cid: URLs"
+        "- PROCESSED HTML shows how mailparser converts them to data: URLs"
       );
       console.log(
-        "that correspond to the Content-ID headers in the email attachments."
+        "- Both reference the same image content, just in different ways"
       );
     }
   } else {
@@ -305,7 +565,7 @@ async function main(): Promise<void> {
   const password = options.password || process.env.GMAIL_PASSWORD;
 
   if (!email || !password) {
-    console.error("❌ Error: Gmail credentials not provided");
+    console.error("Error: Gmail credentials not provided");
     console.log("Please provide credentials via:");
     console.log("1. Command line: --email <email> --password <app-password>");
     console.log("2. Environment variables: GMAIL_EMAIL and GMAIL_PASSWORD");
@@ -326,7 +586,7 @@ async function main(): Promise<void> {
 
     printEmailAnalysis(analysis);
   } catch (error) {
-    console.error("❌ Error:", error);
+    console.error("Error:", error);
     process.exit(1);
   }
 }

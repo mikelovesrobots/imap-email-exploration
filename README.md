@@ -4,11 +4,11 @@ A TypeScript CLI tool that connects to Gmail via IMAP and analyzes the structure
 
 ## Features
 
-- 📧 Connects to Gmail using IMAP
-- 🔍 Analyzes email structure (text/plain, text/html, attachments)
-- 🖼️ Identifies inline images and their CID references
-- 📎 Provides detailed attachment summaries
-- 🎯 Demonstrates how `cid:` URLs in HTML correspond to Content-ID headers in attachments
+- Connects to Gmail using IMAP
+- Analyzes email structure (text/plain, text/html, attachments)
+- Identifies inline images and their CID references
+- Provides detailed attachment summaries
+- Demonstrates how `cid:` URLs in HTML correspond to Content-ID headers in attachments
 
 ## Prerequisites
 
@@ -81,40 +81,66 @@ The tool will:
 3. **Parse Email Structure** - Extracts and analyzes different parts:
    - Subject, sender, date
    - Plain text content
-   - HTML content
+   - **Raw HTML content** (preserving original `cid:` references)
+   - **Processed HTML content** (showing how parsers convert `cid:` to `data:` URLs)
    - All attachments with metadata
 4. **Analyze Inline Images** - Specifically looks for:
    - Images with `Content-Disposition: inline`
    - Content-ID headers in attachments
-   - `cid:` references in HTML content
+   - `cid:` references in raw HTML content
    - Mapping between CID references and actual attachments
+   - **Demonstrates the difference** between raw email structure and processed content
 
 ## Sample Output
 
 ```
 ================================================================================
-📧 EMAIL ANALYSIS
+EMAIL ANALYSIS
 ================================================================================
-📌 Subject: Welcome Email with Images
-👤 From: sender@example.com
-📅 Date: 2024-01-15T10:30:00.000Z
+Subject: Welcome Email with Images
+From: sender@example.com
+Date: 2024-01-15T10:30:00.000Z
 
 ----------------------------------------
-📝 TEXT/PLAIN CONTENT:
+EMAIL STRUCTURE (MIME Parts):
 ----------------------------------------
+Part 1: multipart/related
+  Purpose: Main message container
+
+Part 2: text/plain
+  Purpose: Plain text version of the message
+
+Part 3: text/html
+  Purpose: HTML version of the message
+
+Part 4: image/png
+  Purpose: Inline image (embedded in HTML)
+  Disposition: inline
+  Content-ID: <image001@example.com>
+
+----------------------------------------
+PART CONTENTS:
+----------------------------------------
+
+TEXT/PLAIN CONTENT (Part with text/plain):
 Welcome to our service! Please see the attached images...
 
-----------------------------------------
-🌐 TEXT/HTML CONTENT:
-----------------------------------------
+RAW HTML CONTENT (Part with text/html - original cid: references):
 <html><body>
 <p>Welcome to our service!</p>
 <img src="cid:image001@example.com" alt="Logo">
 <p>Here's our logo above.</p>
 </body></html>
 
+PROCESSED HTML CONTENT (mailparser converted cid: to data: URLs):
+<html><body>
+<p>Welcome to our service!</p>
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA..." alt="Logo">
+<p>Here's our logo above.</p>
+</body></html>
+
 ----------------------------------------
-📎 ATTACHMENTS SUMMARY:
+ATTACHMENT PARTS (inline images & file attachments):
 ----------------------------------------
 1. logo.png
    Type: image/png
@@ -124,7 +150,7 @@ Welcome to our service! Please see the attached images...
    Inline: Yes
 
 ----------------------------------------
-🖼️  INLINE IMAGES & CID REFERENCES:
+CID REFERENCE ANALYSIS:
 ----------------------------------------
 1. logo.png
    Content-ID: <image001@example.com>
@@ -132,26 +158,44 @@ Welcome to our service! Please see the attached images...
    CID References Found: 1
      - cid:image001@example.com
 
-🔍 CID Reference Analysis:
-This demonstrates how inline images are referenced in HTML using cid: URLs
-that correspond to the Content-ID headers in the email attachments.
+How This Works:
+1. The HTML part contains <img src="cid:..." references
+2. Inline image parts have matching Content-ID headers
+3. Email clients resolve cid: URLs by finding the matching Content-ID
+4. This allows images to be embedded without external HTTP requests
+
+Key Observations:
+- RAW HTML shows original cid: references as sent
+- PROCESSED HTML shows how mailparser converts them to data: URLs
+- Both reference the same image content, just in different ways
 ================================================================================
 ```
 
 ## Understanding CID References
 
-This tool specifically demonstrates how email clients handle inline images:
+This tool specifically demonstrates how email clients handle inline images and reveals what happens when email parsers process them:
+
+### Raw Email Structure (What's Actually Sent)
 
 1. **HTML Content** contains references like `<img src="cid:image001@example.com">`
 2. **Attachments** have corresponding `Content-ID: <image001@example.com>` headers
 3. **Email clients** match these to display images inline within the HTML
 
+### What Email Parsers Do
+
+1. **Raw HTML** shows the original `cid:` references as intended by the sender
+2. **Processed HTML** shows how libraries like `mailparser` automatically convert `cid:` URLs to `data:` URLs by embedding the base64-encoded image data directly
+3. This conversion changes the email structure but makes images immediately viewable
+
+### Why This Matters
+
 This is particularly useful for understanding:
 
-- How marketing emails embed images
-- Email security implications of inline content
-- MIME multipart message structure
-- Content-ID header usage in email standards
+- How marketing emails embed images without external requests
+- Email security implications of inline content vs. external images
+- MIME multipart message structure and Content-ID usage
+- The difference between raw email format and processed email content
+- Why some email analysis tools might miss the original CID structure
 
 ## Project Structure
 
